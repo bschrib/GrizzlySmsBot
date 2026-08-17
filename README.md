@@ -20,6 +20,43 @@ the bot logs the number and sends a notification to ntfy.
 If Grizzly returns `NO_NUMBERS`, the bot keeps polling. If Grizzly returns an HTTP
 error, the bot pauses briefly before sending more requests.
 
+## Local Modifications
+
+Upstream acquires a number, notifies, and then keeps polling and buying forever.
+This clone instead holds **one** number at a time and runs a full attempt loop:
+
+1. Acquire a number, push it to ntfy, and pause all workers.
+2. Poll `getStatus` every `CODE_POLL_SECONDS` for up to `HOLD_SECONDS`.
+   - `STATUS_OK:<code>` — push the code as an urgent notification and exit 0.
+   - Nothing in time — `setStatus=8` to cancel (refunds it) and resume hunting.
+3. Any number won by a racing worker while one is already held is cancelled
+   immediately, which is what bounds spending.
+
+`compose.yaml` uses `restart: "no"` so the clean exit on success is not undone
+by Docker relaunching the container.
+
+### Things learned the hard way
+
+- **Abandoned rentals are refunded automatically.** A number left untouched for
+  70 minutes came back as `STATUS_CANCEL` with the balance fully restored, so a
+  dud costs nothing. Cancelling early only frees the slot sooner.
+- **A code only arrives after the number is typed into Apple by hand.** Waiting
+  for one unattended is pointless; `HOLD_SECONDS` is really "how long you get to
+  react to the notification".
+- **A number can be re-armed for another SMS** with `setStatus=3`, which answers
+  `ACCESS_RETRY_GET` and moves it to `STATUS_WAIT_RESEND`. Reports that these
+  numbers only ever receive one code are wrong; the retry action just isn't
+  widely known. The bot re-arms after every code it sees.
+- **Codes can arrive unprompted.** A rental delivered an Apple code 110 seconds
+  after purchase, before the number had been entered anywhere — recycled numbers
+  carry queued messages, or are contended by other renters. So a code is not
+  proof of a successful attempt and must not end the run.
+- **A delivered SMS makes the rental non-refundable.** `setStatus=8` then returns
+  `BAD_ACTION`, and the charge sticks. This is the only way to actually lose
+  money here, which is why the bot keeps holding and re-arming instead of
+  discarding a paid-for number.
+- Because duds are free, `PROVIDER_IDS` is left empty: volume beats selectivity.
+
 ## Requirements
 
 - [Docker](https://www.docker.com/) with Docker Compose
@@ -62,20 +99,24 @@ By default, this example targets **Apple** with `SERVICE=wx` and **Turkey** with
 Start the bot:
 
 ```bash
-docker compose up -d --build
+docker-compose up -d --build
 ```
 
 Watch logs:
 
 ```bash
-docker compose logs -f --tail=100
+docker-compose logs -f --tail=100
 ```
 
 Stop the bot:
 
 ```bash
-docker compose down
+docker-compose down
 ```
+
+Note: this machine has the standalone `docker-compose` binary (Homebrew) but not
+the `docker compose` CLI plugin, so the hyphenated form is required. Docker runs
+under Colima — start it with `colima start` if the daemon is not reachable.
 
 ## Configuration
 
@@ -91,6 +132,8 @@ docker compose down
 | `MAX_REQUESTS_PER_SECOND` | yes | Global request start limit shared by all workers. |
 | `REQUEST_TIMEOUT_SECONDS` | yes | HTTP timeout for Grizzly and ntfy requests. |
 | `STATUS_EVERY_REQUESTS` | no | Log a progress message every N requests. Defaults to `100`. |
+| `HOLD_SECONDS` | no | How long to hold a number waiting for the SMS before cancelling and resuming. Defaults to `600`. |
+| `CODE_POLL_SECONDS` | no | Interval between `getStatus` polls while holding. Defaults to `5`. |
 | `LOG_LEVEL` | no | Python logging level, for example `INFO` or `DEBUG`. |
 | `GRIZZLY_API_URL` | no | Override the Grizzly API endpoint. Mostly useful for debugging. |
 
